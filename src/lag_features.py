@@ -1,32 +1,14 @@
 """
-Leakage-safe completion-time lag features (external-review requirement,
-second round): tests whether the completion-time bottleneck genuinely is
-feature representation, using a fully zero-shot-compatible experiment
-(unlike ARIMA, Section 5.2, which is deliberately excluded from the
-zero-shot claim because it is fit on real target-domain history).
+Completion-time lag features under an operational-availability rule (Section 7.3).
 
-CRITICAL DISTINCTION FROM A NAIVE LAG-FEATURE IMPLEMENTATION: for a focal
-instance i with start time s_i, a "prior completed job's duration" is only
-OPERATIONALLY KNOWABLE if that prior job j actually FINISHED before i
-started -- i.e. end_time_j < s_i -- not merely if j STARTED before i
-(start_time_j < s_i) or appears earlier by index. A job that started
-before i but is still RUNNING when i starts has an unknown duration at
-that moment, even though it is "in the past" by submission order. Using
-start-time or index ordering instead of end_time_j < s_i would silently
-leak not-yet-observed durations into the feature set. This is a distinct,
-easy-to-miss leakage mode from the ones already handled in Section 4 (which
-guards against using FUTURE machine telemetry, not against using a prior
-job's duration before that job has actually finished).
+A prior job's duration is only known once that job has FINISHED. For a focal
+instance i the features therefore use only jobs j with end_time_j < start_time_i;
+ordering by start time or by index would admit jobs that are still running.
 
-For each retained instance i (the SAME instance set used throughout this
-paper, from philly_processed.npz / alibaba_processed.npz, so results are
-directly comparable to Table 5), computes:
-  - last K completed durations (log1p) among jobs/tasks with
-    end_time_j < start_time_i, most-recent-first, imputed with the
-    training-set median log1p(duration) where fewer than K are available
-  - rolling mean/median/std/min/max of the AVAILABLE (non-imputed) lags
-  - a count of how many genuine priors were available (0..K), so the model
-    can learn to trust the lag features less when count is low
+For each retained instance:
+  - the last K = 10 completed durations (log1p), most recent first
+  - their mean, median, standard deviation, minimum and maximum
+  - the number of completed jobs available (0..K)
 
 Usage:
     python src/lag_features.py
@@ -41,7 +23,7 @@ from preprocess_philly import load_job_log
 from preprocess_alibaba import load_task_table
 
 DATA_DIR = Path(__file__).resolve().parent.parent / "data" / "processed"
-K = 10  # matches the main window length for consistency, not a magic number
+K = 10  # same length as the utilization window
 
 
 def compute_lag_features(df: pd.DataFrame, start_col: str, end_col: str,

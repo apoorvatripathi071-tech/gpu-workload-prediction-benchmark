@@ -1,15 +1,6 @@
 """
-Retained-vs-dropped instance comparison (Section 4.4, external-review
-requirement). The preprocessing pipeline keeps only ~56-57% of valid
-jobs/tasks after applying the window-availability and target-availability
-criteria (Section 4.2). Dropped instances are not random -- they are
-disproportionately jobs with insufficient prior machine history (i.e.
-scheduled early in their machine's observed lifetime) or with no telemetry
-during their own execution window (very short jobs). This script checks
-whether that selection materially shifts the benchmark population's
-duration and GPU-count distribution, which bears directly on how the
-paper's results should be read as "jobs with sufficient prior machine
-history," not "all jobs."
+Retained vs. dropped instances (Section 4.4, Table 3): duration, GPUs requested
+and position in the trace, for both datasets.
 
 Usage:
     python src/retention_analysis.py
@@ -33,6 +24,7 @@ def summarize(values: np.ndarray) -> dict:
         "mean": float(np.mean(values)) if len(values) else float("nan"),
         "median": float(np.median(values)) if len(values) else float("nan"),
         "p90": float(np.percentile(values, 90)) if len(values) else float("nan"),
+        "share_at_most_1": float(np.mean(values <= 1)) if len(values) else float("nan"),
     }
 
 

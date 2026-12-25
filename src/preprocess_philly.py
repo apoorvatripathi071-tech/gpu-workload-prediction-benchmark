@@ -1,18 +1,14 @@
 """
-Preprocesses the Microsoft Philly trace into per-job records with:
-  - static request-time features (num_gpus requested, cyclical submit time)
-  - completion_time_sec target (derived from cluster_job_log)
-  - avg_gpu_util target (derived by joining a job's assigned machine/GPU
-    against cluster_gpu_util over its active time window)
+Microsoft Philly trace -> one record per job: job_id, X_window, X_static,
+y_completion, y_util (the job's own GPUs), y_util_machine (whole machine).
 
-NOTE ON SCOPE: Philly's public trace has NO per-job GPU memory usage field
-(only per-server system RAM and static per-GPU capacity). Memory consumption
-is therefore intentionally NOT produced here -- see Section 9.5 (Threats to
-Validity) in the paper draft. Only completion_time_sec and avg_gpu_util are
-cross-dataset-comparable targets.
+Each job is represented by its last scheduling attempt and, for the 3% of jobs
+spanning several machines, by the first machine listed.
 """
 
 import json
+import io
+import itertools
 from pathlib import Path
 
 import numpy as np
@@ -81,42 +77,30 @@ GPU_UTIL_COLS = ["time", "machineId"] + [f"gpu{i}_util" for i in range(8)]
 
 
 def load_gpu_util(machines_filter: set[str] | None = None) -> pd.DataFrame:
-    """Streams cluster_gpu_util (3GB / 44.7M lines) line by line rather than
-    via pandas.read_csv directly.
-
-    Two real problems in the raw file forced this approach:
-    1. A subset of lines have more comma-separated fields than the 10-column
-       header declares (observed e.g. around line 46983 -- looks like a rare
-       logging glitch in the source telemetry, not something documented in
-       the trace README). str.split(',', maxsplit=10) sidesteps this by
-       simply discarding anything past the first 10 fields, rather than
-       failing tokenization like the pandas C parser does.
-    2. At 44.7M rows, loading the full file is unnecessary and memory-heavy
-       when we only need the machines referenced by the job sample being
-       processed -- so filtering happens per line during the read, not after.
-    """
-    path = DATA_DIR / "cluster_gpu_util"
-    rows = []
-    with open(path, encoding="utf-8", errors="replace") as f:
-        next(f)  # header
-        for line in f:
-            parts = line.rstrip("\n").split(",", maxsplit=10)
-            if len(parts) < 10:
-                continue
-            machine = parts[1]
-            if machines_filter is not None and machine not in machines_filter:
-                continue
-            rows.append(parts[:10])
-
-    df = pd.DataFrame(rows, columns=GPU_UTIL_COLS)
+    """Reads cluster_gpu_util (3GB / 44.7M lines) in chunks. A few lines carry
+    more fields than the 10-column header declares; the surplus is ignored."""
+    chunks = []
+    f = open(DATA_DIR / "cluster_gpu_util", encoding="utf-8", errors="replace")
+    next(f)  # header
+    while lines := list(itertools.islice(f, 3_000_000)):
+        trimmed = "\n".join(",".join(p[:10]) for p in (ln.rstrip("\n").split(",", 10) for ln in lines) if len(p) >= 10)
+        c = pd.read_csv(io.StringIO(trimmed), header=None, dtype=str)
+        c.columns = GPU_UTIL_COLS
+        if machines_filter is not None:
+            c = c[c["machineId"].isin(machines_filter)]
+        for col in GPU_UTIL_COLS[2:]:
+            c[col] = pd.to_numeric(c[col], errors="coerce").astype(np.float32)
+        c["machineId"] = c["machineId"].astype("category")
+        chunks.append(c)
+    f.close()
+    df = pd.concat(chunks, ignore_index=True)
+    df["machineId"] = df["machineId"].astype(str)
     # Timestamps carry a trailing tz abbreviation (e.g. "PDT"/"PST") that
     # pandas can't parse directly; both zones are US Pacific (observed only
     # ~1hr apart across DST), and job windows are short relative to that, so
     # the tz suffix is stripped and times are treated as naive/local for the
     # purposes of the completion-time and utilization-window joins.
     df["time"] = pd.to_datetime(df["time"].str.replace(r" P[SD]T$", "", regex=True), errors="coerce")
-    for col in [c for c in GPU_UTIL_COLS if c.startswith("gpu")]:
-        df[col] = pd.to_numeric(df[col], errors="coerce")
     df = df.dropna(subset=["time"])
     return df
 
@@ -125,27 +109,9 @@ WINDOW_LEN = 10  # matches preprocess_alibaba.py -- required for cross-dataset t
 
 
 def attach_gpu_utilization_windowed(jobs: pd.DataFrame, gpu_util: pd.DataFrame, window_len: int = WINDOW_LEN):
-    """For each job, the input window is the last `window_len` per-minute
-    utilization readings on the job's assigned MACHINE (averaged across all
-    8 GPU slots, i.e. general recent machine load -- not the job's own
-    specific GPU(s), since that's what's actually comparable to Alibaba's
-    per-machine, not per-GPU-slot, telemetry) observed strictly BEFORE the
-    job's start_time. The target is this job's own average utilization
-    (on its OWN assigned GPU indices) during its OWN [start_time, end_time]
-    window.
-
-    This mirrors preprocess_alibaba.py's "recent machine history predicts
-    this new job's outcome" framing exactly, rather than an earlier version
-    of this function that used "first N minutes of this same job" as the
-    window -- which would have been a DIFFERENT signal definition than
-    Alibaba's (Alibaba's pai_machine_metric data doesn't support a
-    within-job early-window split at all; see preprocess_alibaba.py's
-    module docstring). Since the whole point of Section 9 is testing
-    whether a model trained on one cluster generalizes to another, both
-    datasets must define "the window" identically -- otherwise a drop in
-    transfer accuracy would be confounded with a change in what the input
-    even means, not just a change in cluster.
-    """
+    """Input window: the last `window_len` per-minute readings on the job's
+    machine (mean over its GPUs) strictly before the job starts. Targets: mean
+    utilization during the job, on its own GPUs and on the whole machine."""
     # Precompute per-machine sorted numpy arrays (times as int64 ns, and both
     # the all-GPU mean used for the history window and the raw 8-column
     # matrix used for the job's own target) ONCE, so each job's lookup is a
@@ -162,7 +128,7 @@ def attach_gpu_utilization_windowed(jobs: pd.DataFrame, gpu_util: pd.DataFrame, 
             "mean_all": g[all_gpu_cols].mean(axis=1).to_numpy(dtype=np.float32),
         }
 
-    job_ids, windows, y_util, y_completion, static_rows = [], [], [], [], []
+    job_ids, windows, y_util, y_util_machine, y_completion, static_rows = [], [], [], [], [], []
     for row in jobs.itertuples(index=False):
         arrs = machine_arrays.get(row.machine)
         if arrs is None:
@@ -191,6 +157,7 @@ def attach_gpu_utilization_windowed(jobs: pd.DataFrame, gpu_util: pd.DataFrame, 
         job_ids.append(row.job_id)
         windows.append(np.nan_to_num(window, nan=0.0))
         y_util.append(target_util)
+        y_util_machine.append(np.nanmean(arrs["mean_all"][idx_start:idx_end]))
         y_completion.append(row.completion_time_sec)
         static_rows.append([
             row.num_gpus, row.submit_hour_sin, row.submit_hour_cos,
@@ -202,7 +169,10 @@ def attach_gpu_utilization_windowed(jobs: pd.DataFrame, gpu_util: pd.DataFrame, 
         "X_window": np.nan_to_num(np.vstack(windows), nan=0.0) if windows else np.empty((0, window_len)),
         "X_static": np.array(static_rows, dtype=np.float64),
         "y_completion": np.array(y_completion, dtype=np.float64),
+        # Two target scopes: the job's own GPUs, and the whole machine (the only
+        # scope Alibaba's telemetry offers).
         "y_util": np.array(y_util, dtype=np.float64),
+        "y_util_machine": np.array(y_util_machine, dtype=np.float64),
     }
 
 
@@ -217,49 +187,25 @@ def add_cyclical_time_features(df: pd.DataFrame, time_col: str) -> pd.DataFrame:
     return df
 
 
-def main(sample_for_util: int | None = None, window_len: int = WINDOW_LEN, out_path: Path | None = None):
+def main(window_lens=(WINDOW_LEN,)):
     print("Loading Philly job log ...")
-    jobs = load_job_log()
+    jobs = add_cyclical_time_features(load_job_log(), "submitted_time")
     print(f"  {len(jobs)} valid jobs after cleaning")
+    gpu_util = load_gpu_util(machines_filter=set(jobs["machine"].unique()))
+    print(f"  {len(gpu_util)} utilization records read", flush=True)
 
-    if sample_for_util:
-        # Utilization join is O(jobs) linear scans; useful to sanity-check
-        # on a subset first before running the full 111k-job join.
-        jobs_for_util = jobs.sample(n=min(sample_for_util, len(jobs)), random_state=42)
-    else:
-        jobs_for_util = jobs
-
-    jobs_for_util = add_cyclical_time_features(jobs_for_util, "submitted_time")
-
-    machines_needed = set(jobs_for_util["machine"].unique())
-    print(f"Loading Philly per-minute GPU utilization for {len(machines_needed)} machines ...")
-    gpu_util = load_gpu_util(machines_filter=machines_needed)
-    print(f"  {len(gpu_util)} utilization records read")
-
-    print(f"Joining GPU utilization (windowed, window_len={window_len}) for {len(jobs_for_util)} jobs ...")
-    data = attach_gpu_utilization_windowed(jobs_for_util, gpu_util, window_len=window_len)
-    print(f"  {len(data['job_id'])}/{len(jobs_for_util)} jobs retained "
-          f"(dropped: machine has fewer than {window_len} history points before job start, "
-          f"or no utilization reading during the job's own window)")
-
-    # Sort by submitted_time so the caller can make a chronological split
-    # (Section 6.3) rather than a random one.
-    order = jobs_for_util.set_index("job_id").loc[data["job_id"]]["submitted_time"].argsort().to_numpy()
-    for key in ("job_id", "X_window", "X_static", "y_completion", "y_util"):
-        data[key] = data[key][order]
-
-    out_path = out_path or (OUT_DIR / "philly_processed.npz")
-    np.savez(out_path, **data)
-    print(f"Wrote {out_path} ({len(data['job_id'])} rows, window_len={window_len})")
+    submitted = jobs.set_index("job_id")["submitted_time"]
+    for w in window_lens:
+        data = attach_gpu_utilization_windowed(jobs, gpu_util, window_len=w)
+        order = submitted.loc[data["job_id"]].argsort().to_numpy()
+        data = {k: v[order] for k, v in data.items()}
+        out_path = OUT_DIR / ("philly_processed.npz" if w == WINDOW_LEN else f"philly_w{w}.npz")
+        np.savez(out_path, **data)
+        print(f"Wrote {out_path} ({len(data['job_id'])}/{len(jobs)} jobs retained, window_len={w})", flush=True)
 
 
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser()
-    parser.add_argument("sample", nargs="?", type=int, default=None,
-                         help="optional job-count cap for quick testing")
-    parser.add_argument("--window-len", type=int, default=WINDOW_LEN)
-    parser.add_argument("--out", type=str, default=None, help="override output .npz path")
-    args = parser.parse_args()
-    out = Path(args.out) if args.out else None
-    main(sample_for_util=args.sample, window_len=args.window_len, out_path=out)
+    parser.add_argument("--window-lens", type=int, nargs="+", default=[WINDOW_LEN])
+    main(parser.parse_args().window_lens)

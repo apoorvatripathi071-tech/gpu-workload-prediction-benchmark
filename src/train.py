@@ -1,12 +1,10 @@
 """
-Trains CNN, LSTM, and Hybrid CNN-LSTM (Section 5/7) on the Philly-processed
-dataset, evaluates in-distribution (Section 9.1) and zero-shot cross-dataset
-transfer to Alibaba (Section 9.2), for both prediction targets
-(completion_time_sec, avg_gpu_util).
+Training and evaluation of one deep model (Sections 5-6): chronological split,
+min-max scaling fitted on the source training split only, Adam with early
+stopping. run_experiments.py calls run() for every configuration in the paper.
 
-Usage:
-    python src/train.py --target completion --epochs 50
-    python src/train.py --target util --epochs 50
+Usage (single configuration, prints metrics):
+    python src/train.py --target util_machine
 """
 
 import argparse
@@ -16,7 +14,6 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn as nn
-from torch.utils.data import DataLoader, TensorDataset
 
 from models import build_model
 
@@ -68,13 +65,23 @@ class Scaler:
         return x * (self.max_ - self.min_) + self.min_
 
 
-def make_loader(x_window, x_static, y, batch_size=64, shuffle=False):
-    ds = TensorDataset(
-        torch.tensor(x_window, dtype=torch.float32),
-        torch.tensor(x_static, dtype=torch.float32),
-        torch.tensor(y, dtype=torch.float32),
-    )
-    return DataLoader(ds, batch_size=batch_size, shuffle=shuffle)
+class BatchLoader:
+    """Yields mini-batches by slicing whole tensors. Same batches as a shuffled
+    DataLoader over a TensorDataset, without its per-sample collation cost."""
+
+    def __init__(self, tensors, batch_size, shuffle):
+        self.tensors, self.batch_size, self.shuffle = tensors, batch_size, shuffle
+
+    def __iter__(self):
+        n = len(self.tensors[0])
+        order = torch.randperm(n) if self.shuffle else None
+        for i in range(0, n, self.batch_size):
+            idx = order[i:i + self.batch_size] if self.shuffle else slice(i, i + self.batch_size)
+            yield tuple(t[idx] for t in self.tensors)
+
+
+def make_loader(x_window, x_static, y, batch_size=256, shuffle=False):
+    return BatchLoader([torch.tensor(a, dtype=torch.float32) for a in (x_window, x_static, y)], batch_size, shuffle)
 
 
 def train_one_model(model, train_loader, val_loader, epochs=50, patience=10, lr=1e-3, device="cpu"):
@@ -111,24 +118,14 @@ def train_one_model(model, train_loader, val_loader, epochs=50, patience=10, lr=
                 break
 
     model.load_state_dict(best_state)
+    model.epochs_run = epoch + 1
     return model
 
 
 @torch.no_grad()
 def evaluate(model, loader, y_scaler, log_transform: bool, device="cpu", return_arrays: bool = False) -> dict:
-    """Inverse-transforms predictions and targets fully back to native units
-    (undoing both min-max scaling and, for completion_time, the log1p
-    transform) BEFORE computing RMSE/MAE/MAPE. This matters because log1p
-    is nonlinear: an RMSE computed in log-space and then linearly rescaled
-    is not the same quantity as RMSE computed in native seconds -- the two
-    only coincide for linear transforms. Metrics reported here are always
-    in native units (Section 8's definitions), matching what's written in
-    the manuscript; only the TRAINING target was log-transformed, as a
-    modeling choice to stop small values (a large fraction of completion
-    times) from being numerically swamped by the heavy right tail during
-    optimization -- see Section 9's discussion of why raw MAPE on
-    completion_time is otherwise dominated by near-zero denominators.
-    """
+    """Metrics in native units: min-max scaling and, for completion time, the
+    log1p transform are undone before any error is computed."""
     model.eval()
     preds, trues = [], []
     for xw, xs, y in loader:
@@ -140,16 +137,8 @@ def evaluate(model, loader, y_scaler, log_transform: bool, device="cpu", return_
     preds = y_scaler.inverse_transform(preds.reshape(-1, 1)).ravel()
     trues = y_scaler.inverse_transform(trues.reshape(-1, 1)).ravel()
     if log_transform:
-        # expm1 grows explosively, so clipping must happen HERE, in
-        # log-space, not on the normalized-[0,1]-ish value beforehand: a
-        # loose margin there (e.g. +0.5) still explodes after expm1
-        # (observed: RMSE ~1e8s on a target that maxes out at 2.1e6s).
-        # Clip to log1p(90 days), a physically generous upper bound for
-        # any real training job, regardless of how far the model
-        # extrapolates under the Alibaba distribution shift. As before,
-        # heavy clipping on the transfer set is itself a reportable
-        # finding about the size of the generalization gap (Section 9.3),
-        # not something to hide by clipping quietly.
+        # Cap at 90 days before expm1, which otherwise turns a modest
+        # extrapolation in log-space into an astronomically large duration.
         log_cap = np.log1p(90 * 24 * 60 * 60)
         n_clipped = int(np.sum(preds > log_cap))
         preds = np.clip(preds, 0, log_cap)
@@ -163,33 +152,13 @@ def evaluate(model, loader, y_scaler, log_transform: bool, device="cpu", return_
     median_ae = float(np.median(np.abs(preds - trues)))
     nonzero = trues != 0
     mape = float(np.mean(np.abs((preds[nonzero] - trues[nonzero]) / trues[nonzero])) * 100) if nonzero.any() else float("nan")
-    # RMSLE: the primary metric for completion_time (Section 8, revised
-    # following external review) -- raw MAPE is unstable for heavy-tailed
-    # targets with near-zero true values (a large fraction of jobs finish
-    # in seconds), and penalizes proportional errors on small values far
-    # more harshly than on large ones. RMSLE instead measures error in
-    # log-ratio terms, which matches how "off by a small vs. large job"
-    # actually feels proportionally, and is far less sensitive to the
-    # near-zero-denominator pathology than raw MAPE. Predictions are
-    # clipped to >= 0 first since RMSLE (like the targets themselves) is
-    # only defined for non-negative values -- a model output dipping
-    # slightly negative should not crash the metric.
     preds_nonneg = np.clip(preds, 0, None)
     rmsle = float(np.sqrt(np.mean((np.log1p(preds_nonneg) - np.log1p(trues)) ** 2)))
-    # Standard companion metric for heavy-tailed duration data (used
-    # throughout the GPU-scheduling literature cited in Section 2):
-    # the fraction of predictions within a factor of 2x of the true value,
-    # which stays meaningful even when MAPE is distorted by near-zero
-    # true values.
     ratio = np.maximum(preds, 1e-6) / np.maximum(trues, 1e-6)
     within_2x = float(np.mean((ratio >= 0.5) & (ratio <= 2.0)) * 100)
     out = {"rmse": rmse, "mae": mae, "median_ae": median_ae, "rmsle": rmsle,
            "mape": mape, "within_2x_pct": within_2x}
     if return_arrays:
-        # Per-sample predictions/truths, needed for paired significance
-        # testing between models on the SAME test points (significance_test.py)
-        # -- not included by default since run()'s results dict is serialized
-        # straight to JSON and numpy arrays aren't JSON-serializable.
         out["_preds"] = preds
         out["_trues"] = trues
     return out
@@ -199,18 +168,11 @@ def run(target: str, epochs: int, batch_size: int, device: str, seed: int = 42,
         philly_path: Path | None = None, alibaba_path: Path | None = None,
         save: bool = True, verbose: bool = True, models_to_run=("cnn", "lstm", "hybrid"),
         return_arrays: bool = False):
-    assert target in ("completion", "util")
+    assert target in ("completion", "util", "util_machine")
     torch.manual_seed(seed)
     np.random.seed(seed)
 
-    y_key = "y_completion" if target == "completion" else "y_util"
-    # completion_time_sec spans 2 to 2.1M seconds (6 orders of magnitude,
-    # median 1524s, 99th percentile 441,015s -- see Section 9 discussion).
-    # Training directly on raw seconds lets the huge right tail dominate
-    # the loss and starves the model of signal for the ~24% of jobs under
-    # 5 minutes; log1p keeps both ends of the distribution comparably
-    # weighted during optimization. Utilization is already bounded [0,100]
-    # and doesn't have this pathology, so it's left untransformed.
+    y_key = f"y_{target}"
     log_transform = (target == "completion")
 
     philly = load_npz(philly_path or (DATA_DIR / "philly_processed.npz"))
@@ -241,13 +203,13 @@ def run(target: str, epochs: int, batch_size: int, device: str, seed: int = 42,
 
     train_loader = make_loader(xw_tr, xs_tr, y_tr, batch_size, shuffle=True)
     val_loader = make_loader(xw_val, xs_val, y_val, batch_size)
-    test_loader = make_loader(xw_test, xs_test, y_test, batch_size)
+    test_loader = make_loader(xw_test, xs_test, y_test, 4096)
 
     # Alibaba transfer set: same scalers (fit on Philly train only), no retraining.
     xw_ali = window_scaler.transform(alibaba["X_window"])
     xs_ali = static_scaler.transform(alibaba["X_static"])
     y_ali = y_scaler.transform(target_values(alibaba).reshape(-1, 1)).ravel()
-    alibaba_loader = make_loader(xw_ali, xs_ali, y_ali, batch_size)
+    alibaba_loader = make_loader(xw_ali, xs_ali, y_ali, 4096)
 
     results = {}
     for name in models_to_run:
@@ -265,7 +227,7 @@ def run(target: str, epochs: int, batch_size: int, device: str, seed: int = 42,
         transfer = evaluate(model, alibaba_loader, y_scaler, log_transform, device, return_arrays=return_arrays)
 
         results[name] = {"in_distribution": in_dist, "transfer": transfer,
-                          "train_time_sec": train_time, "inference_ms_per_sample": inference_time_ms}
+                          "train_time_sec": train_time, "epochs": model.epochs_run, "inference_ms_per_sample": inference_time_ms}
         if verbose:
             log_msg = {k: v for k, v in in_dist.items() if not k.startswith("_")}
             transfer_msg = {k: v for k, v in transfer.items() if not k.startswith("_")}
@@ -274,8 +236,6 @@ def run(target: str, epochs: int, batch_size: int, device: str, seed: int = 42,
             print(f"  train_time={train_time:.1f}s  inference={inference_time_ms:.3f}ms/sample")
 
     if save:
-        # Strip non-JSON-serializable per-sample arrays (only present when
-        # return_arrays=True, used by significance_test.py) before writing.
         serializable = {
             name: {
                 split: {k: v for k, v in metrics.items() if not k.startswith("_")}
@@ -295,9 +255,9 @@ def run(target: str, epochs: int, batch_size: int, device: str, seed: int = 42,
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--target", choices=["completion", "util"], required=True)
+    parser.add_argument("--target", choices=["completion", "util", "util_machine"], required=True)
     parser.add_argument("--epochs", type=int, default=50)
-    parser.add_argument("--batch-size", type=int, default=64)
+    parser.add_argument("--batch-size", type=int, default=256)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()

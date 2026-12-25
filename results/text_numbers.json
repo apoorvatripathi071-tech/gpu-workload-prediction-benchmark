@@ -1,0 +1,22 @@
+{
+ "corr_last_reading_target": {
+  "philly_test": 0.8163540021033597,
+  "alibaba": 0.9653685230025246
+ },
+ "alibaba_pct_targets_above_100": 0.09142997635497879,
+ "philly_completion_sec": {
+  "median": 1515.0,
+  "max": 2455872.0
+ },
+ "alibaba_log_duration_corr": {
+  "previously_started": 0.3748529767434371,
+  "last_completed": 0.06542145095223599
+ },
+ "alibaba_pct_last10_started_still_running_second_half": 92.86870603782428,
+ "alibaba_inst_num_max": 1050.0,
+ "alibaba_metric_rows": 2009423,
+ "alibaba_metric_workers": 2009421,
+ "alibaba_reading_length_median_sec": 1241.0,
+ "alibaba_pct_latest_started_reading_unfinished": 50.671799038448604,
+ "philly_pct_multi_machine": 2.990480778666952
+}
